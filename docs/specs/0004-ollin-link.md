@@ -1,7 +1,7 @@
 # 0004 · Protocolo ollin-link (v1)
 
-- **Estado:** Borrador
-- **Decisiones relacionadas:** [D09](https://github.com/alexrdrzn/ollin/blob/main/docs/decisions.md)
+- **Estado:** Borrador (sin preguntas abiertas)
+- **Decisiones relacionadas:** [D09, D23, D24, D25](https://github.com/alexrdrzn/ollin/blob/main/docs/decisions.md)
 - **Especificaciones relacionadas:** [0003 ABI programa ↔ runtime](https://github.com/alexrdrzn/ollin/blob/main/docs/specs/0003-runtime-abi.md)
 
 Protocolo entre **clientes** (Ollin Studio, HMI Runtime, MCP, CLI) y **dispositivos** (PLC físico, vPLC, simulador). El simulador lo implementa igual que un PLC real, así que para un cliente son indistinguibles.
@@ -10,7 +10,7 @@ Protocolo entre **clientes** (Ollin Studio, HMI Runtime, MCP, CLI) y **dispositi
 
 | Transporte | Detalle |
 |---|---|
-| **WebSocket** (Ethernet/WiFi) | Mensajes binarios; ruta `/ollin/v1`; puerto TCP por defecto **7417** *(provisional, verificar contra el registro IANA)*. Elegimos WebSocket para que el navegador pueda conectarse directamente |
+| **WebSocket** (Ethernet/WiFi) | Mensajes binarios; ruta `/ollin/v1`; puerto TCP por defecto **7417** (D23), configurable en la red de la estación. Elegimos WebSocket para que el navegador pueda conectarse directamente |
 | **USB** | CDC-ACM. Tramas **COBS** delimitadas por `0x00`, con CRC-32 al final de cada trama |
 
 Los dos transportes llevan exactamente los mismos mensajes.
@@ -21,7 +21,10 @@ Los dos transportes llevan exactamente los mismos mensajes.
 
 - **mDNS / DNS-SD:** servicio `_ollin._tcp`. Registros TXT:
   `vendor`, `product` (id del descriptor), `serial`, `fw`, `name` (hostname de la estación), `state` (RUN, STOP, ERROR) y `proto` (versión del protocolo).
-- **USB:** VID 0x303A (Espressif) mientras tanto. Más adelante, PID propio solicitado en `espressif/usb-pids` o VID propio.
+- **USB (D25):**
+  - **MVP (ESP32-S3):** se usa el puerto serie integrado del USB nativo (*USB-Serial-JTAG*), con identificador fijo **VID 0x303A / PID 0x1001**, el mismo en cualquier placa ESP32-S3. Studio enumera los puertos serie con VID 0x303A y envía `hello` con un tiempo de espera corto. Solo los que responden como ollin-link se muestran como PLC.
+  - **Hardware Oubliq (fase de hardware):** USB CDC configurado por software, con producto **"Ollin PLC"** y un **PID propio bajo el VID de Espressif**, solicitado en [`espressif/usb-pids`](https://github.com/espressif/usb-pids). Así Studio lo reconoce sin sondear.
+  - Los puertos sondeados nunca reciben nada más que `hello`, para no interferir con otros dispositivos ESP32.
 
 ## 3. Formato de mensaje
 
@@ -90,9 +93,19 @@ disp.   → auth_ok    { role }
 |---|---|
 | `read { items: [ref] }` | Lectura puntual. `ref` = nombre de tag, dirección (`MW20`) o ruta (`Main.T1.ET`) |
 | `write { items: [{ref, value}] }` | Se aplica entre ciclos. Requiere `operator` (solo tags `readwrite`) o `engineer` |
-| `subscribe { sub, items: [ref], interval_ms }` | El dispositivo envía `notify` periódicamente |
-| `notify { sub, cycle, values: [...] }` | **Instantánea consistente** de un mismo ciclo (`cycle`) |
+| `subscribe { sub, items: [ref], interval_ms }` | El dispositivo envía `notify` cada `interval_ms` (mínimo: el ciclo de la tarea más rápida) |
+| `notify { sub, seq, cycle, full, values: [[i, value], ...] }` | **Instantánea consistente** de un mismo ciclo (`cycle`). `i` es la posición del tag en `items`. Ver §6.4.1 |
+| `resync { sub }` | El cliente pide un `notify` completo |
 | `unsubscribe { sub }` | — |
+
+#### 6.4.1 Notificaciones por cambio (D24)
+
+1. **Primer envío:** el primer `notify` tras `subscribe` lleva `full: true` y **todos** los valores.
+2. **Envíos siguientes:** solo los valores que **cambiaron** desde el `notify` anterior, con `full: false`. Si nada cambió en el intervalo, no se envía nada; la sesión sigue viva gracias a `ping`.
+3. **Comparación:** un valor cambió si su representación binaria es distinta (para REAL, también la comparación es bit a bit). La banda muerta por tag queda para v1.1.
+4. **Secuencia:** `seq` empieza en 0 y aumenta en 1 por cada `notify` de esa suscripción.
+5. **Saturación:** si el dispositivo no puede enviar (búfer lleno), descarta y marca la suscripción como pendiente. El siguiente envío lleva `full: true`.
+6. **Huecos:** si el cliente recibe un `seq` no consecutivo (por ejemplo, una trama USB perdida por CRC), envía `resync`. El dispositivo responde con un `notify` completo y la secuencia continúa.
 
 ### 6.5 Forzado
 | Mensaje | Descripción |
@@ -112,7 +125,12 @@ disp.   → auth_ok    { role }
 - **Versión del protocolo en `hello`:** dentro de un mismo número mayor, los campos nuevos son opcionales y los desconocidos se ignoran.
 - **Mensaje desconocido:** el dispositivo responde `error { code: "unsupported" }`.
 
-## 8. Preguntas abiertas
+## 8. Preguntas resueltas
 
-1. ¿Puerto 7417 definitivo? Verificar colisiones conocidas.
-2. ¿Compresión de `notify` para muchos tags (solo enviar los cambios)? Propuesta: v1.1.
+| Pregunta | Resolución |
+|---|---|
+| ¿Puerto 7417 definitivo? | **Sí** (D23). No aparece en el registro de servicios de nmap, que incorpora las asignaciones de IANA; los puertos cercanos 7410 y 7411 sí están asignados a otros servicios. Configurable por estación |
+| ¿Enviar solo cambios en `notify`? | **Sí, desde v1** (D24), ver §6.4.1. La banda muerta por tag queda para v1.1 |
+| ¿Identificación USB? | **Puerto serie integrado (303A:1001) en el MVP; PID propio de Espressif para el hardware Oubliq** (D25), ver §2 |
+
+No quedan preguntas abiertas.
